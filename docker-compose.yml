@@ -3,6 +3,10 @@ services:
     build: .
     ports:
       - "8765:8000"
+    environment:
+      # Weather Underground による欠測補完（.env で設定。空なら無効）
+      - WU_API_KEY=${WU_API_KEY:-}
+      - WU_STATION_ID=${WU_STATION_ID:-}
     volumes:
       - ./data:/app/data
       - ./app/templates:/app/app/templates

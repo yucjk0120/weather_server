@@ -33,8 +33,10 @@ The 10-minute window matches JMA's standard for "10分間降水量".
 from __future__ import annotations
 
 import bisect
+from typing import TYPE_CHECKING
 
-import aiosqlite
+if TYPE_CHECKING:   # 型注釈のみ。app/wunderground.py (標準ライブラリだけで動かす) から読めるように
+    import aiosqlite
 
 # === Tunable constants ===
 TIP_RESOLUTION = 0.1          # mm — virtual event size

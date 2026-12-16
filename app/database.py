@@ -19,7 +19,8 @@ CREATE TABLE IF NOT EXISTS weather_records (
     wind_gust       REAL,
     illuminance     REAL,
     uv_index        REAL,
-    pressure        REAL
+    pressure        REAL,
+    source          TEXT     -- NULL: 装置から受信 / 'wu': Weather Underground で補完
 );
 """
 
@@ -31,6 +32,8 @@ _INDEXES = [
 _MIGRATIONS = [
     # pressure カラム追加（既存DB対応）
     "ALTER TABLE weather_records ADD COLUMN pressure REAL;",
+    # source カラム追加（Weather Underground による補完レコードの印）
+    "ALTER TABLE weather_records ADD COLUMN source TEXT;",
 ]
 
 

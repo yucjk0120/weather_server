@@ -38,3 +38,4 @@ class WeatherRecord(BaseModel):
     illuminance: float | None = None
     uv_index: float | None = None
     pressure: float | None = None
+    source: str | None = None  # None: 装置から受信 / "wu": Weather Underground で補完

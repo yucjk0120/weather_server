@@ -13,6 +13,7 @@ PWA 対応・SSE によるリアルタイム配信・MD3 Expressive UI・ダー�
 - [起動・停止・更新時の再起動](#起動停止更新時の再起動)
 - [外部公開（Cloudflare Tunnel）](#外部公開cloudflare-tunnel)
 - [受信ブリッジ（receiver-bridge）](#受信ブリッジreceiver-bridge)
+- [Weather Underground による欠測補完](#weather-underground-による欠測補完)
 - [ディレクトリ構成](#ディレクトリ構成)
 - [必要ファイル一覧](#必要ファイル一覧)
 - [内部構成](#内部構成)
@@ -216,6 +217,56 @@ curl -s http://localhost:8766/status          # sensor_pkts_10min が 20 前後�
 
 ---
 
+## Weather Underground による欠測補完
+
+屋外センサの値は、センサのコンソール経由で Weather Underground（WU）の観測所にも記録されている。受信の途絶やサーバの停止で記録が途切れた時間帯を、WU の 5 分ごとの観測で埋める。実装は `app/wunderground.py`。
+
+| 場面 | 方法 |
+|------|------|
+| いま起きた欠測 | サーバが 5 分ごとに直近 24 時間を見て、記録が 7 分以上途切れた時間帯を WU の API で埋める（`.env` に API キーと観測所 ID があるときだけ動く） |
+| これまでの欠測 | `scripts/wu_backfill.py` を一度実行する（WU からダウンロードした CSV、または API） |
+
+### 設定
+
+サーバの `.env` に書いて `docker compose up -d --build`:
+
+```bash
+WU_API_KEY=<API キー>        # wunderground.com の Member Settings → API Keys
+WU_STATION_ID=<観測所 ID>    # I で始まる英数字
+```
+
+`docker compose logs weather-server | grep "WU 補完"` に「有効」と出れば動いている。API を呼ぶのは途切れがあるときだけで、多くても 1 日 600 回ほど（WU の上限は 1 日 1500 回・1 分 30 回）。WU へのアップロード用の Station Key は使わない。
+
+### 補完したデータの扱い
+
+- 補完レコードは `source = 'wu'`（装置から届いたレコードは `NULL`）。`station_id` は装置と同じ。
+- 装置のレコードがある時間帯には入れない。途切れた区間の中で、前後のレコードから 1 分以上離れた WU の観測だけを入れる。
+- いまも欠測中の分は、最新の観測として画面にも流す（SSE）。WU 側の応答が 15 分キャッシュされるので、数分〜20 分ほど遅れる。
+- 装置の観測が後から届いたとき（サーバが止まっていた間に受信ブリッジが溜めた観測の再送など）は、その時刻以降の補完レコードを消して、装置の観測を正とする。
+- 値: API の 5 分ごとの集計のうち、気温・湿度・平均風速・風向は平均、突風・UV は最大、照度は日射（W/m²）の最大に 126.7 を掛けて lux にする。
+- 気圧: WU（コンソールの気圧計）は装置（受信機の BME280）より 1.5 hPa ほど高い。前後 2 日で重なっている時間の差の中央値を引いて合わせる。
+- 雨量: WU の日積算の差を `rainfall_delta` に入れ、`rainfall_total` は `NULL` にする。装置の累計とは基準が違うので、補完レコードの次に届く装置レコードの delta は 0 になり、同じ雨を二重に数えない。前後を装置のレコードに挟まれた区間では、後ろの装置レコードの delta（区間中の雨を含む）から補完した分を差し引く。WU の雨量は 0.254 mm（0.01 インチ）刻みなので、装置（0.3 mm 刻み）と 1 日に 0.2 mm ほど違うことがある。
+- 装置のレコードで値が抜けている項目（NULL。気圧の記録が始まる前など）は、`wu_backfill.py` が前後の WU 観測から埋める。稼働中の自動補完は記録の途切れだけを扱う。
+
+### これまでの欠測を埋める（wu_backfill.py）
+
+WU からダウンロードした観測の CSV（`<観測所ID>_<開始日>_<終了日>_observations.csv`）を、サーバの `data/wu/` に置く。
+
+```bash
+# 試す（メモリ上の複製で実行し、結果を表示するだけ）
+docker compose exec weather-server python3 /app/scripts/wu_backfill.py --csv /app/data/wu --dry-run
+
+# 実行（自動バックアップ付き: data/weather.bak.wu.<日時>.db）
+docker compose exec weather-server python3 /app/scripts/wu_backfill.py --csv /app/data/wu
+```
+
+- 範囲は、WU の最初の観測から装置の最新レコードまで。装置の記録が始まる前の期間（WU にしかない期間）も入る。`--since` / `--until YYYY-MM-DD` で絞れる。
+- `--api` を付けると、装置の稼働期間の途切れは API の 5 分平均で埋める。CSV の気温・風速・気圧などは 5 分間の最大値なので、特に平均風速が 0.5 m/s ほど高めに出る。API は途切れのある日 1 日につき 1 回（2 秒あけて）呼び、今日の分は取らない（`history/all` の応答は 24 時間キャッシュされ、途中までのものが残るため）。
+- 何度実行しても重複しない。サーバを止めずに実行してよい（途切れ 1 か所ごとに確定するので、装置の登録を長く待たせない）。
+- 取り消すときはバックアップから戻す（後ろの装置レコードの雨量も直しているので、補完レコードを消すだけでは元に戻らない）。
+
+---
+
 ## ディレクトリ構成
 
 ```
@@ -225,7 +276,7 @@ weather_server/
 ├── requirements.txt            # Python 依存
 ├── .dockerignore               # ビルドコンテキスト除外
 ├── .gitignore                  # Git 除外（DB, .env 等）
-├── .env.example                # Cloudflare Tunnel 用 .env のひな形（.env は Git 管理外）
+├── .env.example                # .env のひな形（Cloudflare Tunnel・WU 補完。.env は Git 管理外）
 ├── README.md                   # 本ファイル
 │
 ├── app/                        # アプリ本体
@@ -233,6 +284,7 @@ weather_server/
 │   ├── database.py             # SQLite 接続・スキーマ・マイグレーション
 │   ├── models.py               # Pydantic モデル
 │   ├── rainfall.py             # 雨量差分・降水レート算出
+│   ├── wunderground.py         # Weather Underground による欠測補完
 │   ├── templates/
 │   │   └── index.html          # ダッシュボード (HTML+CSS+JS 単一ファイル)
 │   └── static/                 # PWA 資産（即時反映）
@@ -253,6 +305,7 @@ weather_server/
 │
 ├── scripts/
 │   ├── migrate.py              # DB マイグレーションランナー
+│   ├── wu_backfill.py          # これまでの欠測を Weather Underground で補完
 │   └── insert_test_data.py     # テストデータ投入スクリプト
 │
 ├── receiver_bridge/            # 受信機と weather-server をつなぐブリッジ（profile: receiver）
@@ -279,6 +332,7 @@ weather_server/
 | `app/database.py` | SQLite 初期化 |
 | `app/models.py` | Pydantic スキーマ |
 | `app/rainfall.py` | 雨量計算ロジック |
+| `app/wunderground.py` | Weather Underground による欠測補完 |
 
 ### ランタイム（ボリュームマウントで提供）
 
@@ -428,7 +482,8 @@ CREATE TABLE weather_records (
     wind_gust       REAL,                -- 瞬間最大風速 (m/s)
     illuminance     REAL,                -- 照度 (lux)
     uv_index        REAL,                -- UV指数
-    pressure        REAL                 -- 気圧 (hPa)
+    pressure        REAL,                -- 気圧 (hPa)
+    source          TEXT                 -- NULL: 装置から受信 / 'wu': Weather Underground で補完
 );
 CREATE INDEX idx_recorded_at ON weather_records(recorded_at);
 CREATE INDEX idx_station_id  ON weather_records(station_id);

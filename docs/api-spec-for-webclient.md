@@ -107,6 +107,7 @@
     - `rainfall_rate`: 算術平均
     - `wind_dir`: **円形ベクトル平均**（sin/cos の平均から再計算）
     - `wind_gust`: バケット内最大値
+    - `source`: バケット内に補完レコードがあれば `"wu"`、なければ `null`
     - `id`: バケット内 `MIN(id)`
     - `recorded_at`: バケット内 `AVG(recorded_at)`
 
@@ -130,7 +131,8 @@
     "wind_gust": 5.8,
     "illuminance": 25000.0,
     "uv_index": 4.2,
-    "pressure": 1013.25
+    "pressure": 1013.25,
+    "source": null
   }
 ]
 ```
@@ -245,11 +247,12 @@ data: <JSON>
 ### `data` ペイロード
 
 `POST /api/weather` 完了直後の挿入レコード（`WeatherRecord` 1 件）。
+欠測中に Weather Underground で補完したレコード（`source` が `"wu"`）も、補完した時点で同じ形で配信する。
 **`/api/weather/latest` と同じスキーマ**で、フィールド構成は完全一致。
 
 ```
 event: weather
-data: {"id":12346,"station_id":"ST-001","recorded_at":1709700030.0,"temperature":22.6,"humidity":65.0,"rainfall_total":102.4,"rainfall_delta":0.0,"rainfall_rate":1.2,"wind_dir":175.0,"wind_avg":3.1,"wind_gust":5.5,"illuminance":24800.0,"uv_index":4.1,"pressure":1013.30}
+data: {"id":12346,"station_id":"ST-001","recorded_at":1709700030.0,"temperature":22.6,"humidity":65.0,"rainfall_total":102.4,"rainfall_delta":0.0,"rainfall_rate":1.2,"wind_dir":175.0,"wind_avg":3.1,"wind_gust":5.5,"illuminance":24800.0,"uv_index":4.1,"pressure":1013.30,"source":null}
 
 ```
 
@@ -435,6 +438,7 @@ curl -N http://100.x.x.x:8765/api/weather/stream
 | `illuminance` | float \| null | lux | 照度 |
 | `uv_index` | float \| null | — | UV 指数 |
 | `pressure` | float \| null | hPa | 海面気圧 |
+| `source` | string \| null | — | データの出どころ。`null`: 装置から受信 / `"wu"`: 欠測を Weather Underground の観測で補完（[README](../README.md#weather-underground-による欠測補完)）。補完レコードの `rainfall_total` は `null` |
 
 ### 値が `null` になる条件
 

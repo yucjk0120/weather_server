@@ -1,5 +1,7 @@
 import asyncio
 import json
+import logging
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -10,7 +12,8 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sse_starlette.sse import EventSourceResponse
 
-from app.database import get_db, init_db
+from app import wunderground
+from app.database import DB_PATH, get_db, init_db
 from app.models import WeatherInput, WeatherRecord
 from app.rainfall import (
     MAX_APPARENT_RATE,
@@ -29,10 +32,45 @@ def _notify_sse(record: dict) -> None:
         q.put_nowait(record)
 
 
+_log = logging.getLogger("uvicorn.error")
+
+# Weather Underground による欠測補完（.env で設定。API キーと観測所 ID が無ければ動かさない）
+WU_API_KEY = os.environ.get("WU_API_KEY", "")
+WU_STATION_ID = os.environ.get("WU_STATION_ID", "")
+WU_CHECK_INTERVAL = float(os.environ.get("WU_CHECK_INTERVAL_S", "300"))
+
+
+async def _wu_fill_loop() -> None:
+    """直近 24 時間の欠測を、Weather Underground の観測で埋める（5 分ごと）。"""
+    filler = wunderground.LiveFiller(WU_API_KEY, WU_STATION_ID)
+    _log.info("WU 補完: 有効 (観測所 %s, %d 秒ごと)", WU_STATION_ID, WU_CHECK_INTERVAL)
+    # 起動直後は待つ: サーバが止まっていた間に受信ブリッジが溜めたデータの再送を先に受ける
+    await asyncio.sleep(WU_CHECK_INTERVAL)
+    while True:
+        try:
+            res = await asyncio.to_thread(filler.run, DB_PATH)
+            if res["inserted"]:
+                _log.info("WU 補完: %d 件を追加 (API 呼び出し累計 %d 回)",
+                          res["inserted"], filler.api_calls)
+            # いまも欠測中の分は、最新の観測として画面に流す
+            for rec in res["tail"]:
+                _notify_sse(rec)
+        except wunderground.WUError as e:
+            _log.warning("WU 補完: 取得できなかった (%s)", e)
+        except Exception:
+            _log.exception("WU 補完: 失敗")
+        await asyncio.sleep(WU_CHECK_INTERVAL)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     await init_db()
+    wu_task = None
+    if WU_API_KEY and WU_STATION_ID:
+        wu_task = asyncio.create_task(_wu_fill_loop())
     yield
+    if wu_task:
+        wu_task.cancel()
 
 
 app = FastAPI(title="Weather Station API", lifespan=lifespan)
@@ -121,6 +159,14 @@ async def service_worker():
 async def post_weather(data: WeatherInput):
     db = await get_db()
     try:
+        # Weather Underground で補完したレコードのうち、この観測以降のものは消す（装置の観測を正とする）。
+        # サーバが止まっていた間の観測を受信ブリッジが後から再送してきた場合など。
+        # 下の雨量計算は「最新のレコード」を前回とみなすので、この観測より新しいレコードを残さない。
+        await db.execute(
+            "DELETE FROM weather_records WHERE source = ? AND recorded_at >= ?",
+            (wunderground.SOURCE, data.recorded_at),
+        )
+
         # 異常検知: rainfall_total の見かけ降水強度が閾値超 → 装置リセット等として登録スキップ
         # 応答は 200 OK + 'rejected'。デバイス側のリトライを誘発しない。
         if await is_rainfall_anomaly(data.rainfall_total, data.recorded_at, db):
@@ -251,7 +297,8 @@ _BUCKET_AVG_SQL = """
         MAX(wind_gust)              AS wind_gust,
         AVG(illuminance)            AS illuminance,
         AVG(uv_index)               AS uv_index,
-        AVG(pressure)               AS pressure
+        AVG(pressure)               AS pressure,
+        MAX(source)                 AS source
     FROM weather_records
     WHERE recorded_at >= ? AND recorded_at <= ?
     GROUP BY CAST((recorded_at - ?) / ? AS INTEGER), station_id
